@@ -174,3 +174,43 @@ def apply_exclusion_mask(
         with out_mem.open(**profile) as dst:
             dst.write(arr, 1)
         return out_mem.read()
+def apply_slope_mask(
+    ai_mask_bytes: bytes,
+    slope_bytes: bytes | None,
+    max_slope_pct: float = 15.0,
+) -> tuple[bytes, float]:
+    """
+    Eğimi max_slope_pct (%) değerinin üzerindeki dik yamaçları AI olasılık
+    haritasında kesin olarak 0.0 yapar. Dışlanan alan yüzdesini de döndürür.
+    """
+    if slope_bytes is None:
+        return ai_mask_bytes, 0.0
+
+    from rasterio.warp import reproject, Resampling
+
+    with MemoryFile(ai_mask_bytes) as ai_mem:
+        with ai_mem.open() as ai_src:
+            arr = ai_src.read(1).astype(np.float32)
+            profile = ai_src.profile.copy()
+            slope_aligned = np.zeros((ai_src.height, ai_src.width), dtype=np.float32)
+
+            with MemoryFile(slope_bytes) as sl_mem:
+                with sl_mem.open() as sl_src:
+                    reproject(
+                        source=rasterio.band(sl_src, 1),
+                        destination=slope_aligned,
+                        src_transform=sl_src.transform,
+                        src_crs=sl_src.crs,
+                        dst_transform=ai_src.transform,
+                        dst_crs=ai_src.crs,
+                        resampling=Resampling.bilinear,
+                    )
+
+            steep_mask = slope_aligned > float(max_slope_pct)
+            steep_ratio_pct = float(np.mean(steep_mask) * 100.0)
+            arr[steep_mask] = 0.0
+
+    with MemoryFile() as out_mem:
+        with out_mem.open(**profile) as dst:
+            dst.write(arr, 1)
+        return out_mem.read(), steep_ratio_pct

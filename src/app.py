@@ -6,11 +6,13 @@ import matplotlib.pyplot as plt
 import streamlit as st
 import streamlit.components.v1 as components
 
+from network_isochrone import compute_top_k_isochrones
+from dem_fetcher import fetch_copernicus_slope
 from grid import create_analysis_grid
 from indices import generate_demo_area_and_features, attach_features_hybrid
 from osm_fetcher import fetch_osm_facilities, fetch_protected_green_areas, FACILITY_FILTERS
 from sentinel_fetcher import fetch_satellite_layers
-from infer_seg import predict_geotiff_bytes, snap_cells_to_best_open_pixel, apply_exclusion_mask
+from infer_seg import predict_geotiff_bytes, snap_cells_to_best_open_pixel, apply_exclusion_mask, apply_slope_mask
 from pop_fetcher import (
     fetch_worldpop_layer,
     attach_population_to_grid,
@@ -65,7 +67,6 @@ def cached_worldpop_fetch(boundary_geojson_str: str) -> tuple[bytes | None, dict
 
 
 @st.cache_data(show_spinner=False)
-@st.cache_data(show_spinner=False)
 def cached_ai_inference(rgb_bytes: bytes, model_path_str: str) -> tuple[bytes | None, str | None]:
     try:
         mask_bytes = predict_geotiff_bytes(rgb_bytes, model_path=Path(model_path_str))
@@ -79,6 +80,39 @@ def cached_protected_green(boundary_wkt: str):
     from shapely import wkt
     b_gdf = gpd.GeoDataFrame(geometry=[wkt.loads(boundary_wkt)], crs="EPSG:4326")
     return fetch_protected_green_areas(b_gdf)
+
+
+@st.cache_data(show_spinner=False)
+def cached_slope_fetch(boundary_wkt: str) -> tuple[bytes | None, dict | None, str | None]:
+    try:
+        from shapely import wkt
+        b_gdf = gpd.GeoDataFrame(geometry=[wkt.loads(boundary_wkt)], crs="EPSG:4326")
+        slope_bytes, meta = fetch_copernicus_slope(b_gdf)
+        return slope_bytes, meta, None
+    except Exception as exc:
+        return None, None, str(exc)
+
+
+@st.cache_data(show_spinner=False)
+def cached_isochrones(
+    boundary_wkt: str,
+    points_wkt_list: tuple[str, ...],
+    walk_minutes: float,
+    slope_bytes: bytes | None,
+) -> tuple[gpd.GeoDataFrame, dict, str | None]:
+    try:
+        from shapely import wkt
+        b_gdf = gpd.GeoDataFrame(geometry=[wkt.loads(boundary_wkt)], crs="EPSG:4326")
+        p_gdf = gpd.GeoDataFrame(
+            geometry=[wkt.loads(p) for p in points_wkt_list],
+            crs="EPSG:4326",
+        )
+        iso_gdf, summary = compute_top_k_isochrones(
+            b_gdf, p_gdf, walk_minutes=walk_minutes, slope_bytes=slope_bytes
+        )
+        return iso_gdf, summary, None
+    except Exception as exc:
+        return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326"), {}, str(exc)
 
 
 with st.sidebar:
@@ -134,6 +168,19 @@ with st.sidebar:
         0, 60, 20, step=5,
         help="Bu oranın altında boş alana sahip (tamamen bina/sokak dolu) kareler yeni tesis adayı olarak önerilmez.",
     )
+    max_slope_pct = st.slider(
+        "Maks. Arazi Eğimi (%)",
+        min_value=5,
+        max_value=35,
+        value=15,
+        step=1,
+        help="Copernicus DEM (30m) verisine göre bu eğimin üzerindeki dik yamaçlar yapılaşmaya/tesise kapalı sayılır.",
+    )
+    show_isochrones = st.checkbox(
+        "Gerçek Yaya Ağı İzokronu (10 dk — OSM + Tobler)",
+        value=False,
+        help="Önerilen noktalar için kuş uçuşu yerine gerçek OSM yaya yol ağı ve DEM eğimine duyarlı 10 dakikalık erişim poligonu çizer.",
+    )
     cell_size = st.slider(
         "Harita Kare Boyutu (metre)" if is_simple else "Izgara Hücre Boyutu (metre)",
         100, 600, 250, step=50,
@@ -163,6 +210,7 @@ if mode == "Demo Verisi (Hızlı Test)":
     fac_status_label = "Demo"
 else:
     if boundary_file is None:
+        
         status_box.info("Devam etmek için sol panelden bir çalışma alanı sınırı (.geojson) yükleyin.")
         st.stop()
 
@@ -266,6 +314,19 @@ if auto_ai_bytes is not None:
                         ai_model_used += f" | {len(protected_gdf)} korunan yeşil/su alanı dışlandı"
             except Exception as ex:
                 st.warning(f"Korunan alan dışlama hatası: {ex}")
+slope_bytes = None
+# Copernicus DEM (30m) Eğim Kısıtı
+if auto_ai_bytes is not None:
+    with status_box:
+        with st.spinner(f"Copernicus DEM (30m) eğim analizi yapılıyor (>%{max_slope_pct} dışlanıyor)..."):
+            b_wkt = boundary_gdf.to_crs(epsg=4326).geometry.union_all().wkt
+            slope_bytes, slope_meta, slope_err = cached_slope_fetch(b_wkt)
+            if slope_err is None and slope_bytes is not None:
+                auto_ai_bytes, steep_ratio = apply_slope_mask(auto_ai_bytes, slope_bytes, max_slope_pct)
+                if ai_model_used:
+                    ai_model_used += f" | Eğim >%{max_slope_pct} (%{steep_ratio:.1f} alan) dışlandı"
+            elif slope_err:
+                st.warning(f"DEM eğim verisi alınamadı: {slope_err}")
 status_box.info("⏳ Analiz ızgarası, erişilebilirlik skorları ve harita hazırlanıyor...")
 
 # Grid & Hibrit Özellik Çıkarımı
@@ -469,11 +530,59 @@ for rank, ((_, row), pt) in enumerate(zip(sites_wgs.iterrows(), snapped_pts_wgs)
         popup=folium.Popup(card_html, max_width=270),
         icon=folium.Icon(color="red" if is_fair_view else "blue", icon="star"),
     ).add_to(m)
+# Gerçek OSM Yaya Ağı + Tobler Eğim Duyarlı 10 Dk İzokron Katmanı
+iso_summary = None
+if show_isochrones and len(snapped_pts_wgs) > 0:
+    with status_box:
+        with st.spinner("OSM yaya ağı indiriliyor ve Tobler eğim düzeltmeli 10 dk izokronlar hesaplanıyor..."):
+            b_wkt = boundary_gdf.to_crs(epsg=4326).geometry.union_all().wkt
+            pts_wkt = tuple(pt.wkt for pt in snapped_pts_wgs)
+            iso_gdf, iso_summary, iso_err = cached_isochrones(b_wkt, pts_wkt, 10.0, slope_bytes)
 
+            if iso_err:
+                st.warning(f"Yaya ağı izokronu hesaplanamadı: {iso_err}")
+            elif not iso_gdf.empty:
+                iso_layer = folium.FeatureGroup(name="Gerçek 10 Dk Yürüme İzokronu (OSM + Tobler)", show=True)
+                folium.GeoJson(
+                    iso_gdf.__geo_interface__,
+                    style_function=lambda x: {
+                        "fillColor": "#00E5FF",
+                        "color": "#00B8D4",
+                        "weight": 2,
+                        "fillOpacity": 0.22,
+                    },
+                    tooltip=folium.GeoJsonTooltip(
+                        fields=[
+                            "point_rank",
+                            "network_area_km2",
+                            "euclidean_area_km2",
+                            "network_efficiency_pct",
+                            "mean_street_slope_pct",
+                        ],
+                        aliases=[
+                            "Öneri Sırası:",
+                            "Gerçek Yaya Erişim Alanı (km²):",
+                            "Kuş Uçuşu Referans Alan (km²):",
+                            "Ağ Erişim Verimliliği (%):",
+                            "Ort. Sokak Eğimi (%):",
+                        ],
+                    ),
+                ).add_to(iso_layer)
+                
+                iso_layer.add_to(m)
 folium.LayerControl().add_to(m)
 
 col_map, col_chart = st.columns([2, 1])
 with col_map:
+    if iso_summary:
+        tobler_tag = "DEM + Tobler Eğim Düzeltmeli" if iso_summary.get("tobler_enabled") else "Düz Zemin OSM Ağı"
+        st.caption(
+            f"**Yaya Ağı Doğrulaması ({tobler_tag}):** "
+            f"10 dk gerçek yaya erişim alanı ort. **{iso_summary['mean_network_area_km2']:.2f} km²** "
+            f"(Kuş uçuşu referans: {iso_summary['euclidean_area_km2']:.2f} km² → "
+            f"Ağ Verimliliği: **%{iso_summary['mean_efficiency_pct']:.1f}** | "
+            f"Ort. sokak eğimi: **%{iso_summary['mean_street_slope_pct']:.1f}**)"
+        )
     components.html(m.get_root().render(), height=540)
 
 with col_chart:

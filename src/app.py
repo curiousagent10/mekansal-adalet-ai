@@ -1,14 +1,22 @@
 import io
+from pathlib import Path
 import geopandas as gpd
 import folium
 import matplotlib.pyplot as plt
 import streamlit as st
-from streamlit_folium import st_folium
+import streamlit.components.v1 as components
 
 from grid import create_analysis_grid
 from indices import generate_demo_area_and_features, attach_features_hybrid
 from osm_fetcher import fetch_osm_facilities, FACILITY_FILTERS
 from sentinel_fetcher import fetch_satellite_layers
+from infer_seg import predict_geotiff_bytes, snap_cells_to_best_open_pixel
+from pop_fetcher import (
+    fetch_worldpop_layer,
+    attach_population_to_grid,
+    apply_population_weight,
+    compute_population_impact,
+)
 from scoring import (
     compute_scores,
     select_top_k_spaced,
@@ -22,11 +30,16 @@ st.set_page_config(page_title="Mekânsal Adalet Analiz Motoru", layout="wide")
 
 
 @st.cache_data(show_spinner=False)
+def _cached_osm_fetch_raw(boundary_geojson_str: str, facility_type: str) -> str:
+    b_gdf = gpd.read_file(io.StringIO(boundary_geojson_str))
+    fac_gdf = fetch_osm_facilities(b_gdf, facility_type=facility_type)
+    if len(fac_gdf) == 0:
+        return ""
+    return fac_gdf.to_json()
+
 def cached_osm_fetch(boundary_geojson_str: str, facility_type: str) -> tuple[str | None, str | None]:
     try:
-        b_gdf = gpd.read_file(io.StringIO(boundary_geojson_str))
-        fac_gdf = fetch_osm_facilities(b_gdf, facility_type=facility_type)
-        return fac_gdf.to_json(), None
+        return _cached_osm_fetch_raw(boundary_geojson_str, facility_type), None
     except Exception as exc:
         return None, str(exc)
 
@@ -39,6 +52,25 @@ def cached_satellite_fetch(boundary_geojson_str: str) -> tuple[dict | None, dict
         return rasters, meta, None
     except Exception as exc:
         return None, None, str(exc)
+
+
+@st.cache_data(show_spinner=False)
+def cached_worldpop_fetch(boundary_geojson_str: str) -> tuple[bytes | None, dict | None, str | None]:
+    try:
+        b_gdf = gpd.read_file(io.StringIO(boundary_geojson_str))
+        pop_bytes, meta = fetch_worldpop_layer(b_gdf)
+        return pop_bytes, meta, None
+    except Exception as exc:
+        return None, None, str(exc)
+
+
+@st.cache_data(show_spinner=False)
+def cached_ai_inference(rgb_bytes: bytes, model_path_str: str) -> tuple[bytes | None, str | None]:
+    try:
+        mask_bytes = predict_geotiff_bytes(rgb_bytes, model_path=Path(model_path_str))
+        return mask_bytes, None
+    except Exception as exc:
+        return None, str(exc)
 
 
 with st.sidebar:
@@ -70,14 +102,30 @@ with st.sidebar:
         value=False,
         help="Microsoft Planetary Computer üzerinden güncel bulutsuz NDVI, NDBI ve LST verilerini indirir.",
     )
+    auto_worldpop = st.checkbox(
+        "Gerçek Nüfus Verisini Çek (WorldPop 100m)",
+        value=False,
+        help="WorldPop 100m Türkiye veri setinden her karedeki tahmini kişi sayısını çeker.",
+    )
+    auto_ai_seg = st.checkbox(
+        "AI ile Boş Alanları Otomatik Tara (PyTorch U-Net)",
+        value=False,
+        help="Eğitilmiş U-Net modelini Sentinel-2 RGB görüntüsü üzerinde çalıştırıp uygun boş alanları tespit eder.",
+    )
 
-    with st.expander("Uydu / AI Raster Katmanları (Manuel .tif)"):
+    with st.expander("Uydu / Nüfus / AI Katmanları (Manuel .tif)"):
         ndvi_tif = st.file_uploader("NDVI Raster (.tif)", type=["tif", "tiff"])
         ndbi_tif = st.file_uploader("NDBI Raster (.tif)", type=["tif", "tiff"])
         lst_tif = st.file_uploader("Yüzey Sıcaklığı / LST (.tif)", type=["tif", "tiff"])
+        pop_tif = st.file_uploader("Nüfus Raster (.tif)", type=["tif", "tiff"])
         ai_mask_tif = st.file_uploader("Uygun Boş Alan - AI Maskesi (.tif)", type=["tif", "tiff"])
 
     st.header("2. Analiz Parametreleri")
+    min_open_pct = st.slider(
+        "Min. Boş Alan Şartı (%)" if is_simple else "Min. Uygun Boş Alan Eşiği (%)",
+        0, 60, 20, step=5,
+        help="Bu oranın altında boş alana sahip (tamamen bina/sokak dolu) kareler yeni tesis adayı olarak önerilmez.",
+    )
     cell_size = st.slider(
         "Harita Kare Boyutu (metre)" if is_simple else "Izgara Hücre Boyutu (metre)",
         100, 600, 250, step=50,
@@ -87,12 +135,16 @@ with st.sidebar:
 
     st.header("3. Öncelik Ağırlıkları" if is_simple else "3. Adalet Modeli Ağırlıkları")
     weights = {
-        "ndvi_deficit": st.slider("Yeşil Alan Azlığı" if is_simple else "Yeşil Alan Eksikliği (1 - NDVI)", 0.0, 1.0, 0.30),
-        "ndbi": st.slider("Betonlaşma ve Bina Yoğunluğu" if is_simple else "Yapı Yoğunluğu (NDBI)", 0.0, 1.0, 0.25),
-        "lst": st.slider("Yaz Sıcaklığı ve Gölge İhtiyacı" if is_simple else "Yüzey Sıcaklığı / Isı Adası (LST)", 0.0, 1.0, 0.15),
+        "ndvi_deficit": st.slider("Yeşil Alan Azlığı" if is_simple else "Yeşil Alan Eksikliği (1 - NDVI)", 0.0, 1.0, 0.25),
+        "ndbi": st.slider("Betonlaşma ve Bina Yoğunluğu" if is_simple else "Yapı Yoğunluğu (NDBI)", 0.0, 1.0, 0.20),
+        "lst": st.slider("Yaz Sıcaklığı ve Gölge İhtiyacı" if is_simple else "Yüzey Sıcaklığı / Isı Adası (LST)", 0.0, 1.0, 0.10),
         "distance": st.slider("Mevcut Park/Tesise Uzaklık" if is_simple else "Mevcut Tesise Uzaklık (m)", 0.0, 1.0, 0.20),
         "suitability": st.slider("Yapım İçin Uygun Boş Alan" if is_simple else "Uygun Boş Alan (AI Katmanı)", 0.0, 1.0, 0.10),
     }
+    pop_weight = st.slider(
+        "Yaşayan Nüfus Yoğunluğu" if is_simple else "Nüfus Yoğunluğu (WorldPop)",
+        0.0, 1.0, 0.15,
+    )
 
 st.title("Sosyal Alan & Park İhtiyaç Haritası" if is_simple else "Mekânsal Adalet & Sosyal Donatı Yer Seçimi Motoru")
 status_box = st.empty()
@@ -116,27 +168,29 @@ else:
                 fac_json, osm_err = cached_osm_fetch(boundary_gdf.to_crs(epsg=4326).to_json(), facility_type)
         status_box.empty()
         if osm_err is None:
-            facilities_gdf = gpd.read_file(io.StringIO(fac_json))
-            fac_status_label = f"Gerçek OSM ({len(facilities_gdf)} adet)"
+            if not fac_json:
+                facilities_gdf = gpd.GeoDataFrame({"name": [], "type": [], "geometry": []}, crs="EPSG:4326")
+                fac_status_label = f"Gerçek OSM (0 adet — {facility_type} yok)"
+                st.info(f"**Tesis Yoktur:** Seçilen çalışma alanı sınırları içinde OpenStreetMap kayıtlarına göre hiç **{facility_type}** bulunmamaktadır.")
+            else:
+                facilities_gdf = gpd.read_file(io.StringIO(fac_json))
+                fac_status_label = f"Gerçek OSM ({len(facilities_gdf)} adet)"
         else:
-            st.warning(f"OSM sunucusu şu an yanıt vermedi ({osm_err}). Harita mevcut tesis olmadan gösteriliyor.")
+            if st.button("OSM'yi Tekrar Dene"):
+                _cached_osm_fetch_raw.clear()
+                st.rerun()
             facilities_gdf = gpd.GeoDataFrame({"name": [], "type": [], "geometry": []}, crs="EPSG:4326")
             fac_status_label = "OSM Alınamadı (0 adet)"
-    else:
-        if facilities_file is None:
-            status_box.info("Mevcut tesisler için GeoJSON dosyasını yükleyin.")
-            st.stop()
-        status_box.empty()
-        facilities_gdf = gpd.read_file(io.BytesIO(facilities_file.getvalue()))
-        fac_status_label = f"Yüklenen GeoJSON ({len(facilities_gdf)} adet)"
 
-# Otomatik Sentinel-2 & Landsat çekimi
-sat_rasters: dict[str, bytes | None] = {"ndvi": None, "ndbi": None, "lst_norm": None}
+boundary_wgs_json = boundary_gdf.to_crs(epsg=4326).to_json()
+
+# Otomatik Sentinel-2 & Landsat çekimi (AI taraması için RGB gerektiğinde de çalışır)
+sat_rasters: dict[str, bytes | None] = {"ndvi": None, "ndbi": None, "lst_norm": None, "rgb": None}
 sat_meta: dict[str, str] = {}
-if auto_satellite:
+if auto_satellite or (auto_ai_seg and ai_mask_tif is None):
     with status_box:
-        with st.spinner("Sentinel-2 (NDVI/NDBI) ve Landsat (LST) uydu verileri çekiliyor..."):
-            fetched_rasters, fetched_meta, sat_err = cached_satellite_fetch(boundary_gdf.to_crs(epsg=4326).to_json())
+        with st.spinner("Sentinel-2 (NDVI/NDBI/RGB) ve Landsat (LST) uydu verileri çekiliyor..."):
+            fetched_rasters, fetched_meta, sat_err = cached_satellite_fetch(boundary_wgs_json)
     status_box.empty()
     if sat_err is None and fetched_rasters is not None:
         sat_rasters = fetched_rasters
@@ -144,8 +198,41 @@ if auto_satellite:
     else:
         st.warning(f"Uydu verisi otomatik çekilemedi ({sat_err}). Simülasyon katmanları kullanılıyor.")
 
-if len(facilities_gdf) == 0:
-    st.warning("Bu sınır içinde seçilen türde kayıtlı mevcut tesis bulunamadı; tüm alan tesissiz (yüksek ihtiyaçlı) kabul edildi.")
+# Otomatik WorldPop nüfus çekimi
+auto_pop_bytes = None
+if auto_worldpop and pop_tif is None:
+    with status_box:
+        with st.spinner("WorldPop 100m nüfus verisi çekiliyor..."):
+            fetched_pop, _, pop_err = cached_worldpop_fetch(boundary_wgs_json)
+    status_box.empty()
+    if pop_err is None and fetched_pop is not None:
+        auto_pop_bytes = fetched_pop
+    else:
+        st.warning(f"WorldPop nüfus verisi alınamadı ({pop_err}). Simülasyon nüfus kullanılıyor.")
+
+# Otomatik PyTorch U-Net AI Boş Alan Taraması
+auto_ai_bytes = None
+ai_model_used = None
+if auto_ai_seg and ai_mask_tif is None:
+    model_path = Path("models/best_unet_real.pth")
+    if not model_path.exists():
+        model_path = Path("models/best_unet.pth")
+
+    if sat_rasters.get("rgb") is None:
+        st.warning("AI taraması için Sentinel-2 RGB görüntüsü alınamadı; simülasyon kullanılıyor.")
+    elif not model_path.exists():
+        st.warning("Eğitilmiş model (models/best_unet_real.pth) bulunamadı.")
+    else:
+        with status_box:
+            with st.spinner("PyTorch U-Net uydu görüntüsünde uygun boş alanları tarıyor..."):
+                pred_bytes, ai_err = cached_ai_inference(sat_rasters["rgb"], str(model_path))
+        status_box.empty()
+        if ai_err is None and pred_bytes is not None:
+            auto_ai_bytes = pred_bytes
+            ai_model_used = f"PyTorch U-Net ({model_path.name})"
+        else:
+            st.warning(f"AI segmentasyon çalıştırılamadı ({ai_err}). Simülasyon kullanılıyor.")
+
 
 # Grid & Hibrit Özellik Çıkarımı
 grid_utm = create_analysis_grid(boundary_gdf, cell_size_m=cell_size)
@@ -156,46 +243,71 @@ if len(grid_utm) == 0:
 facilities_utm = facilities_gdf.to_crs(grid_utm.crs) if len(facilities_gdf) > 0 else gpd.GeoDataFrame(geometry=[], crs=grid_utm.crs)
 
 raster_map = {
-    "ndvi": ndvi_tif.getvalue() if ndvi_tif else sat_rasters.get("ndvi"),
-    "ndbi": ndbi_tif.getvalue() if ndbi_tif else sat_rasters.get("ndbi"),
-    "lst_norm": lst_tif.getvalue() if lst_tif else sat_rasters.get("lst_norm"),
-    "suitable_land_ratio": ai_mask_tif.getvalue() if ai_mask_tif else None,
+    "ndvi": ndvi_tif.getvalue() if ndvi_tif else (sat_rasters.get("ndvi") if auto_satellite else None),
+    "ndbi": ndbi_tif.getvalue() if ndbi_tif else (sat_rasters.get("ndbi") if auto_satellite else None),
+    "lst_norm": lst_tif.getvalue() if lst_tif else (sat_rasters.get("lst_norm") if auto_satellite else None),
+    "suitable_land_ratio": ai_mask_tif.getvalue() if ai_mask_tif else auto_ai_bytes,
 }
 grid_utm, source_status = attach_features_hybrid(grid_utm, facilities_utm, raster_bytes_map=raster_map)
-scored_utm = compute_scores(grid_utm, weights)
 
+pop_bytes_final = pop_tif.getvalue() if pop_tif else auto_pop_bytes
+grid_utm, pop_status = attach_population_to_grid(grid_utm, pop_raster_bytes=pop_bytes_final)
+
+scored_utm = compute_scores(grid_utm, weights)
+scored_utm = apply_population_weight(scored_utm, weights, pop_weight)
+
+ai_label = ai_model_used if ai_model_used else source_status["suitable_land_ratio"]
+total_pop_str = f"{int(round(scored_utm['pop_count'].sum())):,}".replace(",", ".")
 st.caption(
     f"**Aktif Veri Kaynakları:** Tesisler: `{fac_status_label}` | "
     f"NDVI: `{source_status['ndvi']}` | NDBI: `{source_status['ndbi']}` | "
-    f"LST: `{source_status['lst_norm']}` | AI Uygun Alan: `{source_status['suitable_land_ratio']}`"
+    f"LST: `{source_status['lst_norm']}` | Nüfus: `{pop_status} (~{total_pop_str} kişi)` | "
+    f"AI Uygun Alan: `{ai_label}`"
 )
 if sat_meta:
     s2_txt = sat_meta.get("sentinel2", "Bulunamadı")
     ls_txt = sat_meta.get("landsat", "Bulunamadı")
     st.caption(f"**Uydu Çekim Bilgisi:** Sentinel-2: `{s2_txt}` | Landsat-8/9: `{ls_txt}`")
 
-top_biased = select_top_k_spaced(scored_utm, "score_biased", k=top_k, min_spacing_m=min_spacing)
-top_fair = select_top_k_spaced(scored_utm, "score_fair", k=top_k, min_spacing_m=min_spacing)
+min_suit_ratio = min_open_pct / 100.0
+candidate_pool = scored_utm[scored_utm["suitable_land_ratio"] >= min_suit_ratio]
+if len(candidate_pool) < top_k:
+    st.info(
+        f"%{min_open_pct} boş alan şartını sağlayan yeterli kare bulunamadı "
+        f"({len(candidate_pool)} adet); en yüksek boş alan oranına sahip adaylar kullanıldı."
+    )
+    candidate_pool = scored_utm.sort_values("suitable_land_ratio", ascending=False).head(max(top_k * 5, 25))
+
+top_biased = select_top_k_spaced(candidate_pool, "score_biased", k=top_k, min_spacing_m=min_spacing)
+top_fair = select_top_k_spaced(candidate_pool, "score_fair", k=top_k, min_spacing_m=min_spacing)
 
 if len(facilities_utm) > 0:
     impact_biased = evaluate_justice_impact(scored_utm, facilities_utm, top_biased)
     impact_fair = evaluate_justice_impact(scored_utm, facilities_utm, top_fair)
+    pop_impact = compute_population_impact(scored_utm, impact_fair, impact_biased)
 
     c1, c2, c3, c4 = st.columns(4)
     if is_simple:
         walk_before = walking_minutes(impact_fair["mean_dist_before_m"])
         walk_after = walking_minutes(impact_fair["mean_dist_after_m"])
-        c1.metric("Başlangıçta 10 Dk Yürüme Kapsaması", f"%{impact_fair['coverage_before_pct']:.0f}")
-        c2.metric(
-            "Rant Odaklı Yaklaşım Kapsaması",
-            f"%{impact_biased['coverage_after_pct']:.0f}",
-            delta=f"{impact_biased['coverage_after_pct'] - impact_fair['coverage_before_pct']:+.0f} puan",
-        )
-        c3.metric(
-            "İhtiyaç Odaklı (Adil) Kapsama",
-            f"%{impact_fair['coverage_after_pct']:.0f}",
-            delta=f"{impact_fair['coverage_after_pct'] - impact_fair['coverage_before_pct']:+.0f} puan",
-        )
+        if pop_impact:
+            gained_fair_str = f"+{pop_impact['gained_fair']:,}".replace(",", ".")
+            gained_biased_str = f"+{pop_impact['gained_biased']:,}".replace(",", ".")
+            c1.metric("Başlangıçta 10 Dk Erişen Nüfus", f"%{pop_impact['pct_before']:.0f}")
+            c2.metric(
+                "Rant Odaklı Yaklaşım (10 Dk)",
+                f"%{pop_impact['pct_after_biased']:.0f}",
+                delta=f"{gained_biased_str} kişi",
+            )
+            c3.metric(
+                "Adil Dağılım Yaklaşımı (10 Dk)",
+                f"%{pop_impact['pct_after_fair']:.0f}",
+                delta=f"{gained_fair_str} kişi",
+            )
+        else:
+            c1.metric("Başlangıçta 10 Dk Yürüme Kapsaması", f"%{impact_fair['coverage_before_pct']:.0f}")
+            c2.metric("Rant Odaklı Kapsama", f"%{impact_biased['coverage_after_pct']:.0f}")
+            c3.metric("Adil Dağılım Kapsaması", f"%{impact_fair['coverage_after_pct']:.0f}")
         c4.metric(
             "Ortalama Yürüme Süresi",
             f"~{walk_after} dk",
@@ -216,12 +328,20 @@ if len(facilities_utm) > 0:
             delta=f"{impact_fair['gini_after'] - impact_fair['gini_before']:+.3f}",
             delta_color="inverse",
         )
-        c4.metric(
-            "Mod B Ort. Mesafe",
-            f"{impact_fair['mean_dist_after_m']:.0f} m",
-            delta=f"{impact_fair['mean_dist_after_m'] - impact_fair['mean_dist_before_m']:+.0f} m",
-            delta_color="inverse",
-        )
+        if pop_impact:
+            gained_str = f"+{pop_impact['gained_fair']:,}".replace(",", ".")
+            c4.metric(
+                "Mod B Nüfus Kapsaması (<800m)",
+                f"%{pop_impact['pct_after_fair']:.1f}",
+                delta=f"{gained_str} kişi",
+            )
+        else:
+            c4.metric(
+                "Mod B Ort. Mesafe",
+                f"{impact_fair['mean_dist_after_m']:.0f} m",
+                delta=f"{impact_fair['mean_dist_after_m'] - impact_fair['mean_dist_before_m']:+.0f} m",
+                delta_color="inverse",
+            )
 else:
     impact_fair = None
     impact_biased = None
@@ -270,45 +390,49 @@ for _, row in fac_wgs.iterrows():
         tooltip=f"Mevcut: {label}",
     ).add_to(m)
 
-for rank, (_, row) in enumerate(sites_wgs.iterrows(), start=1):
-    pt = row.geometry.centroid
+snapped_pts_wgs = snap_cells_to_best_open_pixel(selected_sites, raster_map.get("suitable_land_ratio"))
+for rank, ((_, row), pt) in enumerate(zip(sites_wgs.iterrows(), snapped_pts_wgs), start=1):
     puan = row[score_field]
     seviye = priority_label(puan)
     dk = walking_minutes(row["dist_to_facility_m"])
     km_str = f"{row['dist_to_facility_m'] / 1000:.2f} km" if row["dist_to_facility_m"] >= 1000 else f"{row['dist_to_facility_m']:.0f} m"
+    pop_cell = f"~{int(round(row['pop_count'])):,}".replace(",", ".")
 
     if is_simple:
         if is_fair_view:
             reason = describe_cell_reasons(row)
             body = (
                 f"<b>{rank}. Öncelikli Nokta — {seviye} ({puan:.0f}/100)</b><br>"
+                f"<b>Hücre Nüfusu:</b> {pop_cell} kişi<br>"
                 f"<b>Ulaşım:</b> ~{dk} dk yürüme ({km_str})<br>"
                 f"<b>Durum:</b> {reason}"
             )
         else:
             body = (
                 f"<b>{rank}. Rant Odaklı Öneri ({puan:.0f}/100)</b><br>"
+                f"<b>Hücre Nüfusu:</b> {pop_cell} kişi<br>"
                 f"<b>Ulaşım:</b> Mevcut tesise ~{dk} dk ({km_str})<br>"
                 f"<b>Neden:</b> Yüksek taşınmaz değeri ve mevcut yatırım yoğunluğu"
             )
     else:
         body = (
             f"<b>Öneri #{rank} | Skor: {puan:.1f}/100 ({seviye})</b><br>"
+            f"Nüfus: {pop_cell} kişi | Uygun Alan: %{row['suitable_land_ratio']*100:.0f}<br>"
             f"NDVI: {row['ndvi']:.2f} | NDBI: {row['ndbi']:.2f} | LST: {row['lst_norm']:.2f}<br>"
-            f"Mesafe: {row['dist_to_facility_m']:.0f} m (~{dk} dk) | Uygun Alan: %{row['suitable_land_ratio']*100:.0f}"
+            f"Mesafe: {row['dist_to_facility_m']:.0f} m (~{dk} dk)"
         )
 
     card_html = (
-        "<div style='width:230px; max-width:230px; white-space:normal; "
+        "<div style='width:240px; max-width:240px; white-space:normal; "
         "word-wrap:break-word; font-size:12px; line-height:1.4;'>"
         f"{body}</div>"
     )
-    short_tip = f"{rank}. Öncelikli Nokta ({puan:.0f}/100) — Detay için tıklayın"
+    short_tip = f"{rank}. Öncelikli Nokta ({puan:.0f}/100) — {pop_cell} kişi"
 
     folium.Marker(
         [pt.y, pt.x],
         tooltip=short_tip,
-        popup=folium.Popup(card_html, max_width=260),
+        popup=folium.Popup(card_html, max_width=270),
         icon=folium.Icon(color="red" if is_fair_view else "blue", icon="star"),
     ).add_to(m)
 
@@ -316,7 +440,7 @@ folium.LayerControl().add_to(m)
 
 col_map, col_chart = st.columns([2, 1])
 with col_map:
-    st_folium(m, width=None, height=540)
+    components.html(m.get_root().render(), height=540)
 
 with col_chart:
     if impact_fair is not None:
@@ -337,11 +461,11 @@ with col_chart:
         ax.legend()
         st.pyplot(fig)
 
-    export_cols = ["cell_id", "score_fair_100", "score_biased_100", "ndvi", "ndbi", "dist_to_facility_m", "geometry"]
+    export_cols = ["cell_id", "score_fair_100", "score_biased_100", "pop_count", "ndvi", "ndbi", "dist_to_facility_m", "geometry"]
     export_geojson = sites_wgs[export_cols].to_json()
     st.download_button(
         "Önerilen Noktaları GeoJSON İndir",
         data=export_geojson,
         file_name="onerilen_tesisler.geojson",
         mime="application/geo+json",
-    )   
+    )

@@ -10,3 +10,14 @@ data/raw/
 data/
 models/
 outputs/
+@"
+
+# Büyük veri, önbellek ve model ağırlıkları
+data/worldpop_*.tif
+data/seg_real/
+data/osm_cache/
+models/*.pth
+outputs/
+__pycache__/
+*.pyc
+"@ | Add-Content .gitignore

@@ -8,6 +8,7 @@ from streamlit_folium import st_folium
 from grid import create_analysis_grid
 from indices import generate_demo_area_and_features, attach_features_hybrid
 from osm_fetcher import fetch_osm_facilities, FACILITY_FILTERS
+from sentinel_fetcher import fetch_satellite_layers
 from scoring import (
     compute_scores,
     select_top_k_spaced,
@@ -28,6 +29,16 @@ def cached_osm_fetch(boundary_geojson_str: str, facility_type: str) -> tuple[str
         return fac_gdf.to_json(), None
     except Exception as exc:
         return None, str(exc)
+
+
+@st.cache_data(show_spinner=False)
+def cached_satellite_fetch(boundary_geojson_str: str) -> tuple[dict | None, dict | None, str | None]:
+    try:
+        b_gdf = gpd.read_file(io.StringIO(boundary_geojson_str))
+        rasters, meta = fetch_satellite_layers(b_gdf)
+        return rasters, meta, None
+    except Exception as exc:
+        return None, None, str(exc)
 
 
 with st.sidebar:
@@ -54,7 +65,13 @@ with st.sidebar:
         else:
             facilities_file = st.file_uploader("Mevcut Tesisler (.geojson)", type=["geojson", "json"])
 
-    with st.expander("Uydu / AI Raster Katmanları (İsteğe Bağlı .tif)"):
+    auto_satellite = st.checkbox(
+        "Gerçek Uydu Verisini Otomatik Çek (Sentinel-2 & Landsat)",
+        value=False,
+        help="Microsoft Planetary Computer üzerinden güncel bulutsuz NDVI, NDBI ve LST verilerini indirir.",
+    )
+
+    with st.expander("Uydu / AI Raster Katmanları (Manuel .tif)"):
         ndvi_tif = st.file_uploader("NDVI Raster (.tif)", type=["tif", "tiff"])
         ndbi_tif = st.file_uploader("NDBI Raster (.tif)", type=["tif", "tiff"])
         lst_tif = st.file_uploader("Yüzey Sıcaklığı / LST (.tif)", type=["tif", "tiff"])
@@ -113,6 +130,20 @@ else:
         facilities_gdf = gpd.read_file(io.BytesIO(facilities_file.getvalue()))
         fac_status_label = f"Yüklenen GeoJSON ({len(facilities_gdf)} adet)"
 
+# Otomatik Sentinel-2 & Landsat çekimi
+sat_rasters: dict[str, bytes | None] = {"ndvi": None, "ndbi": None, "lst_norm": None}
+sat_meta: dict[str, str] = {}
+if auto_satellite:
+    with status_box:
+        with st.spinner("Sentinel-2 (NDVI/NDBI) ve Landsat (LST) uydu verileri çekiliyor..."):
+            fetched_rasters, fetched_meta, sat_err = cached_satellite_fetch(boundary_gdf.to_crs(epsg=4326).to_json())
+    status_box.empty()
+    if sat_err is None and fetched_rasters is not None:
+        sat_rasters = fetched_rasters
+        sat_meta = fetched_meta or {}
+    else:
+        st.warning(f"Uydu verisi otomatik çekilemedi ({sat_err}). Simülasyon katmanları kullanılıyor.")
+
 if len(facilities_gdf) == 0:
     st.warning("Bu sınır içinde seçilen türde kayıtlı mevcut tesis bulunamadı; tüm alan tesissiz (yüksek ihtiyaçlı) kabul edildi.")
 
@@ -125,9 +156,9 @@ if len(grid_utm) == 0:
 facilities_utm = facilities_gdf.to_crs(grid_utm.crs) if len(facilities_gdf) > 0 else gpd.GeoDataFrame(geometry=[], crs=grid_utm.crs)
 
 raster_map = {
-    "ndvi": ndvi_tif.getvalue() if ndvi_tif else None,
-    "ndbi": ndbi_tif.getvalue() if ndbi_tif else None,
-    "lst_norm": lst_tif.getvalue() if lst_tif else None,
+    "ndvi": ndvi_tif.getvalue() if ndvi_tif else sat_rasters.get("ndvi"),
+    "ndbi": ndbi_tif.getvalue() if ndbi_tif else sat_rasters.get("ndbi"),
+    "lst_norm": lst_tif.getvalue() if lst_tif else sat_rasters.get("lst_norm"),
     "suitable_land_ratio": ai_mask_tif.getvalue() if ai_mask_tif else None,
 }
 grid_utm, source_status = attach_features_hybrid(grid_utm, facilities_utm, raster_bytes_map=raster_map)
@@ -138,6 +169,10 @@ st.caption(
     f"NDVI: `{source_status['ndvi']}` | NDBI: `{source_status['ndbi']}` | "
     f"LST: `{source_status['lst_norm']}` | AI Uygun Alan: `{source_status['suitable_land_ratio']}`"
 )
+if sat_meta:
+    s2_txt = sat_meta.get("sentinel2", "Bulunamadı")
+    ls_txt = sat_meta.get("landsat", "Bulunamadı")
+    st.caption(f"**Uydu Çekim Bilgisi:** Sentinel-2: `{s2_txt}` | Landsat-8/9: `{ls_txt}`")
 
 top_biased = select_top_k_spaced(scored_utm, "score_biased", k=top_k, min_spacing_m=min_spacing)
 top_fair = select_top_k_spaced(scored_utm, "score_fair", k=top_k, min_spacing_m=min_spacing)
@@ -204,7 +239,8 @@ scored_wgs = scored_utm.to_crs(epsg=4326)
 fac_wgs = facilities_utm.to_crs(epsg=4326) if len(facilities_utm) > 0 else facilities_utm
 sites_wgs = selected_sites.to_crs(epsg=4326)
 
-center = [scored_wgs.geometry.centroid.y.mean(), scored_wgs.geometry.centroid.x.mean()]
+utm_centroids = scored_utm.geometry.centroid.to_crs(epsg=4326)
+center = [utm_centroids.y.mean(), utm_centroids.x.mean()]
 m = folium.Map(location=center, zoom_start=13, tiles="OpenStreetMap")
 folium.TileLayer(
     tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
@@ -308,4 +344,4 @@ with col_chart:
         data=export_geojson,
         file_name="onerilen_tesisler.geojson",
         mime="application/geo+json",
-    )
+    )   

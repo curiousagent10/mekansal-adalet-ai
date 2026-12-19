@@ -7,3 +7,5 @@ streamlit>=1.38.0
 folium>=0.17.0
 streamlit-folium>=0.22.0
 matplotlib>=3.9.0
+pystac-client
+planetary-computer

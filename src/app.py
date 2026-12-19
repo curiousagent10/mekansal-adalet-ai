@@ -20,11 +20,14 @@ from scoring import (
 st.set_page_config(page_title="Mekânsal Adalet Analiz Motoru", layout="wide")
 
 
-@st.cache_data(show_spinner="OpenStreetMap'ten mevcut tesisler çekiliyor...")
-def cached_osm_fetch(boundary_geojson_str: str, facility_type: str) -> str:
-    b_gdf = gpd.read_file(io.StringIO(boundary_geojson_str))
-    fac_gdf = fetch_osm_facilities(b_gdf, facility_type=facility_type)
-    return fac_gdf.to_json()
+@st.cache_data(show_spinner=False)
+def cached_osm_fetch(boundary_geojson_str: str, facility_type: str) -> tuple[str | None, str | None]:
+    try:
+        b_gdf = gpd.read_file(io.StringIO(boundary_geojson_str))
+        fac_gdf = fetch_osm_facilities(b_gdf, facility_type=facility_type)
+        return fac_gdf.to_json(), None
+    except Exception as exc:
+        return None, str(exc)
 
 
 with st.sidebar:
@@ -75,6 +78,7 @@ with st.sidebar:
     }
 
 st.title("Sosyal Alan & Park İhtiyaç Haritası" if is_simple else "Mekânsal Adalet & Sosyal Donatı Yer Seçimi Motoru")
+status_box = st.empty()
 
 # Veri yükleme
 if mode == "Demo Verisi (Hızlı Test)":
@@ -82,24 +86,30 @@ if mode == "Demo Verisi (Hızlı Test)":
     fac_status_label = "Demo"
 else:
     if boundary_file is None:
-        st.info("Devam etmek için sol panelden bir çalışma alanı sınırı (.geojson) yükleyin.")
+        status_box.info("Devam etmek için sol panelden bir çalışma alanı sınırı (.geojson) yükleyin.")
         st.stop()
+
     boundary_gdf = gpd.read_file(io.BytesIO(boundary_file.getvalue()))
     if boundary_gdf.crs is None:
         boundary_gdf = boundary_gdf.set_crs(epsg=4326)
 
     if fac_source == "OpenStreetMap'ten Otomatik Çek":
-        try:
-            fac_json = cached_osm_fetch(boundary_gdf.to_crs(epsg=4326).to_json(), facility_type)
+        with status_box:
+            with st.spinner("OpenStreetMap'ten mevcut tesisler çekiliyor..."):
+                fac_json, osm_err = cached_osm_fetch(boundary_gdf.to_crs(epsg=4326).to_json(), facility_type)
+        status_box.empty()
+        if osm_err is None:
             facilities_gdf = gpd.read_file(io.StringIO(fac_json))
             fac_status_label = f"Gerçek OSM ({len(facilities_gdf)} adet)"
-        except Exception as err:
-            st.error(f"OSM verisi çekilemedi: {err}")
-            st.stop()
+        else:
+            st.warning(f"OSM sunucusu şu an yanıt vermedi ({osm_err}). Harita mevcut tesis olmadan gösteriliyor.")
+            facilities_gdf = gpd.GeoDataFrame({"name": [], "type": [], "geometry": []}, crs="EPSG:4326")
+            fac_status_label = "OSM Alınamadı (0 adet)"
     else:
         if facilities_file is None:
-            st.info("Mevcut tesisler için GeoJSON dosyasını yükleyin.")
+            status_box.info("Mevcut tesisler için GeoJSON dosyasını yükleyin.")
             st.stop()
+        status_box.empty()
         facilities_gdf = gpd.read_file(io.BytesIO(facilities_file.getvalue()))
         fac_status_label = f"Yüklenen GeoJSON ({len(facilities_gdf)} adet)"
 
@@ -123,7 +133,6 @@ raster_map = {
 grid_utm, source_status = attach_features_hybrid(grid_utm, facilities_utm, raster_bytes_map=raster_map)
 scored_utm = compute_scores(grid_utm, weights)
 
-# Veri kaynağı durum şeridi
 st.caption(
     f"**Aktif Veri Kaynakları:** Tesisler: `{fac_status_label}` | "
     f"NDVI: `{source_status['ndvi']}` | NDBI: `{source_status['ndbi']}` | "
@@ -258,7 +267,6 @@ for rank, (_, row) in enumerate(sites_wgs.iterrows(), start=1):
         "word-wrap:break-word; font-size:12px; line-height:1.4;'>"
         f"{body}</div>"
     )
-
     short_tip = f"{rank}. Öncelikli Nokta ({puan:.0f}/100) — Detay için tıklayın"
 
     folium.Marker(
@@ -267,6 +275,7 @@ for rank, (_, row) in enumerate(sites_wgs.iterrows(), start=1):
         popup=folium.Popup(card_html, max_width=260),
         icon=folium.Icon(color="red" if is_fair_view else "blue", icon="star"),
     ).add_to(m)
+
 folium.LayerControl().add_to(m)
 
 col_map, col_chart = st.columns([2, 1])

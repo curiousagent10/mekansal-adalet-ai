@@ -7,3 +7,6 @@ data/raw/
 *.tiff
 *.pt
 *.pth
+data/
+models/
+outputs/

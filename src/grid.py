@@ -22,11 +22,9 @@ def create_analysis_grid(boundary_gdf: gpd.GeoDataFrame, cell_size_m: int = 250)
     cells = [box(x, y, x + cell_size_m, y + cell_size_m) for x in xs for y in ys]
     grid = gpd.GeoDataFrame({"geometry": cells}, crs=utm_crs)
 
-    # Sadece sınır içi kesişen hücreleri tut ve sınırla kırp
     grid = gpd.clip(grid, union_geom).reset_index(drop=True)
     grid["cell_id"] = grid.index
     grid["area_m2"] = grid.geometry.area
-    # Çok küçük kenar artıklarını temizle (%15 eşiği)
     grid = grid[grid["area_m2"] >= (cell_size_m ** 2) * 0.15].reset_index(drop=True)
     grid["cell_id"] = grid.index
     return grid

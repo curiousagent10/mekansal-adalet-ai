@@ -23,6 +23,12 @@ GDAL_ENV = {
 }
 
 
+def _remove_s2_offset(arr: np.ndarray) -> np.ndarray:
+    valid = arr[arr > 0]
+    if valid.size > 0 and float(np.percentile(valid, 5)) > 900.0:
+        return np.clip(arr - 1000.0, 0.0, None)
+    return arr
+
 def _read_clipped_band(href: str, bbox_wgs84: tuple, out_shape: tuple | None = None):
     """Cloud Optimized GeoTIFF (COG) dosyasından yalnızca bbox içindeki pencereyi okur."""
     west, south, east, north = bbox_wgs84
@@ -135,10 +141,19 @@ def fetch_satellite_layers(
         ndvi = np.clip((b08 - b04) / (b08 + b04 + 1e-6), -1.0, 1.0).astype(np.float32)
         ndbi = np.clip((b11 - b08) / (b11 + b08 + 1e-6), -1.0, 1.0).astype(np.float32)
         rgb = np.stack([_stretch_uint8(b04), _stretch_uint8(b03), _stretch_uint8(b02)], axis=0)
+        ms5 = np.stack([
+            _remove_s2_offset(b04),
+            _remove_s2_offset(b03),
+            _remove_s2_offset(b02),
+            _remove_s2_offset(b08),
+            _remove_s2_offset(b11),
+        ], axis=0)
+        ms5 = np.clip(ms5 / 4000.0, 0.0, 1.0).astype(np.float32)
 
         rasters["ndvi"] = _write_geotiff_bytes(ndvi, prof, out_dir / "ndvi.tif" if out_dir else None)
         rasters["ndbi"] = _write_geotiff_bytes(ndbi, prof, out_dir / "ndbi.tif" if out_dir else None)
         rasters["rgb"] = _write_geotiff_bytes(rgb, prof, out_dir / "rgb.tif" if out_dir else None)
+        rasters["ms5"] = _write_geotiff_bytes(ms5, prof, out_dir / "ms5.tif" if out_dir else None)
 
         s2_date = str(item.datetime)[:10]
         s2_cloud = item.properties.get("eo:cloud_cover", 0)

@@ -8,9 +8,9 @@ import streamlit.components.v1 as components
 
 from grid import create_analysis_grid
 from indices import generate_demo_area_and_features, attach_features_hybrid
-from osm_fetcher import fetch_osm_facilities, FACILITY_FILTERS
+from osm_fetcher import fetch_osm_facilities, fetch_protected_green_areas, FACILITY_FILTERS
 from sentinel_fetcher import fetch_satellite_layers
-from infer_seg import predict_geotiff_bytes, snap_cells_to_best_open_pixel
+from infer_seg import predict_geotiff_bytes, snap_cells_to_best_open_pixel, apply_exclusion_mask
 from pop_fetcher import (
     fetch_worldpop_layer,
     attach_population_to_grid,
@@ -65,12 +65,20 @@ def cached_worldpop_fetch(boundary_geojson_str: str) -> tuple[bytes | None, dict
 
 
 @st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False)
 def cached_ai_inference(rgb_bytes: bytes, model_path_str: str) -> tuple[bytes | None, str | None]:
     try:
         mask_bytes = predict_geotiff_bytes(rgb_bytes, model_path=Path(model_path_str))
         return mask_bytes, None
     except Exception as exc:
         return None, str(exc)
+
+
+@st.cache_data(show_spinner=False)
+def cached_protected_green(boundary_wkt: str):
+    from shapely import wkt
+    b_gdf = gpd.GeoDataFrame(geometry=[wkt.loads(boundary_wkt)], crs="EPSG:4326")
+    return fetch_protected_green_areas(b_gdf)
 
 
 with st.sidebar:
@@ -214,25 +222,51 @@ if auto_worldpop and pop_tif is None:
 auto_ai_bytes = None
 ai_model_used = None
 if auto_ai_seg and ai_mask_tif is None:
-    model_path = Path("models/best_unet_real.pth")
-    if not model_path.exists():
-        model_path = Path("models/best_unet.pth")
+    model_5band = Path("models/best_unet_5band.pth")
+    model_3band = Path("models/best_unet_real.pth")
+    if not model_3band.exists():
+        model_3band = Path("models/best_unet.pth")
 
-    if sat_rasters.get("rgb") is None:
-        st.warning("AI taraması için Sentinel-2 RGB görüntüsü alınamadı; simülasyon kullanılıyor.")
-    elif not model_path.exists():
-        st.warning("Eğitilmiş model (models/best_unet_real.pth) bulunamadı.")
+    if model_5band.exists() and sat_rasters.get("ms5") is not None:
+        model_path = model_5band
+        ai_input_bytes = sat_rasters["ms5"]
+        model_label = f"PyTorch 5-Band Multispektral ({model_path.name})"
+    elif model_3band.exists() and sat_rasters.get("rgb") is not None:
+        model_path = model_3band
+        ai_input_bytes = sat_rasters["rgb"]
+        model_label = f"PyTorch U-Net ({model_path.name})"
+    else:
+        model_path = None
+        ai_input_bytes = None
+        model_label = None
+
+    if ai_input_bytes is None:
+        st.warning("AI taraması için Sentinel-2 görüntüsü veya eğitilmiş model bulunamadı; simülasyon kullanılıyor.")
     else:
         with status_box:
-            with st.spinner("PyTorch U-Net uydu görüntüsünde uygun boş alanları tarıyor..."):
-                pred_bytes, ai_err = cached_ai_inference(sat_rasters["rgb"], str(model_path))
+            with st.spinner("PyTorch 5-Band Multispektral AI uydu görüntüsünde uygun boş alanları tarıyor..."):
+                pred_bytes, ai_err = cached_ai_inference(ai_input_bytes, str(model_path))
         status_box.empty()
         if ai_err is None and pred_bytes is not None:
             auto_ai_bytes = pred_bytes
-            ai_model_used = f"PyTorch U-Net ({model_path.name})"
+            ai_model_used = model_label
         else:
             st.warning(f"AI segmentasyon çalıştırılamadı ({ai_err}). Simülasyon kullanılıyor.")
 
+# Mevcut Park, Orman, Mezarlık ve Spor Sahalarını Mutlak Kısıt Olarak Dışla
+if auto_ai_bytes is not None:
+    with status_box:
+        with st.spinner("Korunan park, orman ve su alanları (OSM) dışlanıyor..."):
+            try:
+                b_wkt = boundary_gdf.to_crs(epsg=4326).geometry.union_all().wkt
+                protected_gdf = cached_protected_green(b_wkt)
+                if not protected_gdf.empty:
+                    auto_ai_bytes = apply_exclusion_mask(auto_ai_bytes, protected_gdf)
+                    if ai_model_used:
+                        ai_model_used += f" | {len(protected_gdf)} korunan yeşil/su alanı dışlandı"
+            except Exception as ex:
+                st.warning(f"Korunan alan dışlama hatası: {ex}")
+status_box.info("⏳ Analiz ızgarası, erişilebilirlik skorları ve harita hazırlanıyor...")
 
 # Grid & Hibrit Özellik Çıkarımı
 grid_utm = create_analysis_grid(boundary_gdf, cell_size_m=cell_size)
@@ -469,3 +503,5 @@ with col_chart:
         file_name="onerilen_tesisler.geojson",
         mime="application/geo+json",
     )
+    
+    status_box.empty()

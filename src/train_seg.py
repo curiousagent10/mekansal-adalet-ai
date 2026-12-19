@@ -2,181 +2,189 @@ import argparse
 from pathlib import Path
 import numpy as np
 from PIL import Image
-import rasterio
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader, random_split
-import albumentations as A
+from torch.utils.data import Dataset, DataLoader
 import segmentation_models_pytorch as smp
-from tqdm import tqdm
 
 
-def read_rgb_image(path: Path) -> np.ndarray:
-    """GeoTIFF (.tif) veya standart (.png/.jpg) görüntüyü HxWx3 uint8 olarak okur."""
-    if path.suffix.lower() in (".tif", ".tiff"):
-        with rasterio.open(path) as src:
-            arr = src.read([1, 2, 3]).transpose(1, 2, 0).astype(np.float32)
-            mx = np.percentile(arr, 99) if arr.max() > 255 else 255.0
-            arr = np.clip(arr / (mx + 1e-6) * 255.0, 0, 255).astype(np.uint8)
-            return arr
-    return np.array(Image.open(path).convert("RGB"), dtype=np.uint8)
+class MultispectralParcelNet(nn.Module):
+    """
+    5 bantlı (B04, B03, B02, B08, B11) girişten anlık NDVI/NDBI/NDWI üretir;
+    UnetPlusPlus derin bağlamını tam çözünürlüklü (1x) kenar dalıyla birleştirir.
+    """
+    def __init__(self, in_channels: int = 5):
+        super().__init__()
+        self.in_channels = in_channels
+        eff_channels = 8 if in_channels == 5 else in_channels
 
-
-def read_binary_mask(path: Path) -> np.ndarray:
-    """Maskeyi HxW float32 (0.0 veya 1.0) olarak okur."""
-    if path.suffix.lower() in (".tif", ".tiff"):
-        with rasterio.open(path) as src:
-            m = src.read(1)
-    else:
-        m = np.array(Image.open(path).convert("L"))
-    return (m > 0).astype(np.float32)
-
-
-class SatelliteSegDataset(Dataset):
-    def __init__(self, img_dir: Path, mask_dir: Path, transform=None):
-        self.img_paths = sorted(
-            [p for p in img_dir.iterdir() if p.suffix.lower() in (".tif", ".tiff", ".png", ".jpg")]
+        self.backbone = smp.UnetPlusPlus(
+            encoder_name="resnet34",
+            encoder_weights="imagenet",
+            in_channels=eff_channels,
+            classes=16,
         )
+        self.fullres_branch = nn.Sequential(
+            nn.Conv2d(eff_channels, 32, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 16, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(16),
+            nn.ReLU(inplace=True),
+        )
+        self.head = nn.Sequential(
+            nn.Conv2d(32, 16, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(16),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(16, 1, kernel_size=1),
+        )
+
+    def _enrich_channels(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[1] != 5:
+            return x
+        # FP16 taşmasını önlemek için indeks oranlarını float32 hesapla
+        with torch.amp.autocast("cuda", enabled=False):
+            xf = x.float()
+            b04 = xf[:, 0:1]
+            b03 = xf[:, 1:2]
+            b08 = xf[:, 3:4]
+            b11 = xf[:, 4:5]
+            ndvi = torch.clamp((b08 - b04) / (b08 + b04 + 1e-4), -1.0, 1.0)
+            ndbi = torch.clamp((b11 - b08) / (b11 + b08 + 1e-4), -1.0, 1.0)
+            ndwi = torch.clamp((b03 - b08) / (b03 + b08 + 1e-4), -1.0, 1.0)
+            return torch.cat([xf, ndvi, ndbi, ndwi], dim=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_in = self._enrich_channels(x)
+        feat_deep = self.backbone(x_in)
+        feat_fine = self.fullres_branch(x_in)
+        return self.head(torch.cat([feat_deep, feat_fine], dim=1))
+
+
+class MultispectralSegDataset(Dataset):
+    def __init__(self, img_paths: list[Path], mask_dir: Path, augment: bool = False):
+        self.img_paths = img_paths
         self.mask_dir = mask_dir
-        self.transform = transform
+        self.augment = augment
 
     def __len__(self):
         return len(self.img_paths)
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx: int):
         img_path = self.img_paths[idx]
-        mask_path = self.mask_dir / img_path.name
-        if not mask_path.exists():
-            mask_path = self.mask_dir / f"{img_path.stem}.png"
+        if img_path.suffix == ".npy":
+            img = np.load(img_path).astype(np.float32)  # (C, H, W)
+        else:
+            arr = np.array(Image.open(img_path).convert("RGB"), dtype=np.float32) / 255.0
+            img = np.transpose(arr, (2, 0, 1))
 
-        image = read_rgb_image(img_path)
-        mask = read_binary_mask(mask_path)
+        mask_path = self.mask_dir / f"{img_path.stem}.png"
+        mask = (np.array(Image.open(mask_path).convert("L"), dtype=np.float32) > 127).astype(np.float32)
 
-        if self.transform:
-            aug = self.transform(image=image, mask=mask)
-            image, mask = aug["image"], aug["mask"]
+        if self.augment:
+            if np.random.rand() < 0.5:
+                img = np.flip(img, axis=2).copy()
+                mask = np.flip(mask, axis=1).copy()
+            if np.random.rand() < 0.5:
+                img = np.flip(img, axis=1).copy()
+                mask = np.flip(mask, axis=0).copy()
+            k = np.random.randint(0, 4)
+            if k > 0:
+                img = np.rot90(img, k, axes=(1, 2)).copy()
+                mask = np.rot90(mask, k, axes=(0, 1)).copy()
 
-        img_t = torch.from_numpy(image.transpose(2, 0, 1)).float() / 255.0
-        mask_t = torch.from_numpy(mask).unsqueeze(0).float()
-        return img_t, mask_t
+        return torch.from_numpy(img), torch.from_numpy(mask).unsqueeze(0)
 
 
-def create_demo_dataset(base_dir: Path, num_samples: int = 80, tile_size: int = 256):
-    """Gerçek veri seti indirmeden GPU eğitim hattını test etmek için sentetik uydu karoları üretir."""
-    img_dir = base_dir / "images"
-    mask_dir = base_dir / "masks"
-    img_dir.mkdir(parents=True, exist_ok=True)
-    mask_dir.mkdir(parents=True, exist_ok=True)
+def train(data_dir: Path, out_model: Path, epochs: int = 40, batch_size: int = 16, lr: float = 5e-4):
+    img_dir = data_dir / "images"
+    mask_dir = data_dir / "masks"
+
+    img_paths = sorted(list(img_dir.glob("*.npy")) + list(img_dir.glob("*.png")))
+    if not img_paths:
+        raise FileNotFoundError(f"Eğitim görüntüsü bulunamadı: {img_dir}")
+
+    sample_in = np.load(img_paths[0]) if img_paths[0].suffix == ".npy" else np.zeros((3, 256, 256))
+    in_channels = int(sample_in.shape[0])
 
     rng = np.random.default_rng(42)
-    for i in range(num_samples):
-        # Gri/kahverengi yoğun kentsel doku arka planı
-        img = rng.integers(85, 145, size=(tile_size, tile_size, 3), dtype=np.uint8)
-        mask = np.zeros((tile_size, tile_size), dtype=np.uint8)
+    indices = rng.permutation(len(img_paths))
+    val_size = max(1, int(len(img_paths) * 0.15))
+    val_paths = [img_paths[i] for i in indices[:val_size]]
+    train_paths = [img_paths[i] for i in indices[val_size:]]
 
-        # Uygun boş/toprak/yeşil parseller (açık kahverengi-yeşil bloklar)
-        for _ in range(rng.integers(2, 5)):
-            h, w = rng.integers(32, 96, size=2)
-            y = rng.integers(0, tile_size - h)
-            x = rng.integers(0, tile_size - w)
-            img[y : y + h, x : x + w, 0] = rng.integers(140, 185)
-            img[y : y + h, x : x + w, 1] = rng.integers(155, 205)
-            img[y : y + h, x : x + w, 2] = rng.integers(80, 125)
-            mask[y : y + h, x : x + w] = 255
+    train_loader = DataLoader(
+        MultispectralSegDataset(train_paths, mask_dir, augment=True),
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0,
+        pin_memory=True,
+    )
+    val_loader = DataLoader(
+        MultispectralSegDataset(val_paths, mask_dir, augment=False),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=True,
+    )
 
-        Image.fromarray(img).save(img_dir / f"tile_{i:03d}.png")
-        Image.fromarray(mask).save(mask_dir / f"tile_{i:03d}.png")
-
-    print(f"[Demo] {num_samples} sentetik karo oluşturuldu: {base_dir}")
-
-
-def compute_iou(logits: torch.Tensor, targets: torch.Tensor, thresh: float = 0.5) -> float:
-    preds = (torch.sigmoid(logits) > thresh).float()
-    inter = (preds * targets).sum().item()
-    union = ((preds + targets) > 0).float().sum().item()
-    return inter / (union + 1e-6)
-
-
-def train(data_dir: Path, out_model: Path, epochs: int = 10, batch_size: int = 16, lr: float = 3e-4):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Eğitim cihazı: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
+    print(f"Cihaz: {device} | Kanal: {in_channels} -> +3 İndeks | Eğitim: {len(train_paths)} | Doğrulama: {len(val_paths)}")
 
-    train_tf = A.Compose([
-        A.HorizontalFlip(p=0.5),
-        A.VerticalFlip(p=0.5),
-        A.RandomRotate90(p=0.5),
-    ])
+    model = MultispectralParcelNet(in_channels=in_channels).to(device)
 
-    full_ds = SatelliteSegDataset(data_dir / "images", data_dir / "masks", transform=train_tf)
-    if len(full_ds) == 0:
-        raise RuntimeError(f"'{data_dir / 'images'}' klasöründe görüntü bulunamadı.")
-
-    val_len = max(1, int(len(full_ds) * 0.2))
-    train_len = len(full_ds) - val_len
-    train_ds, val_ds = random_split(full_ds, [train_len, val_len])
-
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=0)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
-
-    model = smp.Unet(
-        encoder_name="resnet34",
-        encoder_weights="imagenet",
-        in_channels=3,
-        classes=1,
-    ).to(device)
-
-    bce = nn.BCEWithLogitsLoss()
-    dice = smp.losses.DiceLoss(mode="binary")
+    bce_loss = nn.BCEWithLogitsLoss()
+    dice_loss = smp.losses.DiceLoss(mode="binary")
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
-    out_model.parent.mkdir(parents=True, exist_ok=True)
     best_iou = -1.0
+    out_model.parent.mkdir(parents=True, exist_ok=True)
 
     for epoch in range(1, epochs + 1):
         model.train()
         train_loss = 0.0
-        for imgs, masks in tqdm(train_loader, desc=f"Epoch {epoch}/{epochs}", leave=False):
+        for imgs, masks in train_loader:
             imgs, masks = imgs.to(device), masks.to(device)
             optimizer.zero_grad()
             with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                 logits = model(imgs)
-                loss = 0.5 * bce(logits, masks) + 0.5 * dice(logits, masks)
+                loss = 0.5 * bce_loss(logits, masks) + 0.5 * dice_loss(logits, masks)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
             train_loss += loss.item()
 
+        scheduler.step()
+
         model.eval()
-        val_ious = []
+        total_inter = 0.0
+        total_union = 0.0
         with torch.no_grad():
             for imgs, masks in val_loader:
                 imgs, masks = imgs.to(device), masks.to(device)
                 with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                     logits = model(imgs)
-                val_ious.append(compute_iou(logits, masks))
+                preds = (torch.sigmoid(logits) > 0.5).float()
+                total_inter += (preds * masks).sum().item()
+                total_union += ((preds + masks) > 0).float().sum().item()
 
-        mean_iou = float(np.mean(val_ious))
-        print(f"Epoch {epoch:02d}/{epochs} | Train Loss: {train_loss / len(train_loader):.4f} | Val IoU: {mean_iou:.4f}")
+        global_iou = total_inter / (total_union + 1e-6)
+        print(f"Epoch {epoch:02d}/{epochs} | Train Loss: {train_loss / len(train_loader):.4f} | Val IoU: {global_iou:.4f}")
 
-        if mean_iou > best_iou:
-            best_iou = mean_iou
+        if global_iou > best_iou:
+            best_iou = global_iou
             torch.save(model.state_dict(), out_model)
 
-    print(f"Eğitim tamamlandı. En iyi model kaydedildi: {out_model} (Val IoU: {best_iou:.4f})")
+    print(f"\nEğitim tamamlandı! En iyi Val IoU: {best_iou:.4f} -> {out_model.resolve()}")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Uydu Uygun Boş Alan Segmentasyon Eğitimi")
-    parser.add_argument("--data-dir", type=Path, default=Path("data/seg"))
-    parser.add_argument("--out-model", type=Path, default=Path("models/best_unet.pth"))
-    parser.add_argument("--epochs", type=int, default=8)
+    parser = argparse.ArgumentParser(description="5 Bantlı + Tam Çözünürlüklü Multispektral Segmentasyon Eğitimi")
+    parser.add_argument("--data-dir", type=Path, default=Path("data/seg_ms"))
+    parser.add_argument("--out-model", type=Path, default=Path("models/best_unet_5band.pth"))
+    parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--demo", action="store_true", help="Sentetik veriyle hızlı GPU testi çalıştırır")
     args = parser.parse_args()
-
-    if args.demo:
-        args.data_dir = Path("data/seg_demo")
-        create_demo_dataset(args.data_dir)
-
     train(args.data_dir, args.out_model, epochs=args.epochs, batch_size=args.batch_size)

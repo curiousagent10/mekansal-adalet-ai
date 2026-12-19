@@ -21,3 +21,8 @@ outputs/
 __pycache__/
 *.pyc
 "@ | Add-Content .gitignore
+data/
+outputs/
+__pycache__/
+*.pyc
+models/*.pth

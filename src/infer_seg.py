@@ -1,114 +1,106 @@
-import argparse
 from pathlib import Path
 import numpy as np
+import geopandas as gpd
 import rasterio
 from rasterio.io import MemoryFile
-from rasterio.transform import from_bounds
-import torch
-import segmentation_models_pytorch as smp
-import geopandas as gpd
 from rasterio.mask import mask as rasterio_mask
 from shapely.geometry import Point
+import torch
+import segmentation_models_pytorch as smp
+
+from train_seg import MultispectralParcelNet
+
+_MODEL_CACHE: dict[tuple[str, int], tuple[torch.nn.Module, torch.device]] = {}
 
 
-def create_demo_geotiff(out_path: Path):
-    """İTÜ Maslak çevresi için coğrafi referanslı örnek RGB GeoTIFF üretir."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    h, w = 512, 512
-    rng = np.random.default_rng(123)
-    rgb = rng.integers(85, 140, size=(3, h, w), dtype=np.uint8)
+def _load_model(model_path: str | Path, in_channels: int):
+    key = (str(Path(model_path).resolve()), in_channels)
+    if key in _MODEL_CACHE:
+        return _MODEL_CACHE[key]
 
-    for _ in range(14):
-        bh, bw = rng.integers(40, 110, size=2)
-        y = rng.integers(0, h - bh)
-        x = rng.integers(0, w - bw)
-        rgb[0, y : y + bh, x : x + bw] = rng.integers(145, 185)
-        rgb[1, y : y + bh, x : x + bw] = rng.integers(160, 205)
-        rgb[2, y : y + bh, x : x + bw] = rng.integers(85, 120)
-
-    transform = from_bounds(29.010, 41.095, 29.040, 41.118, w, h)
-    with rasterio.open(
-        out_path,
-        "w",
-        driver="GTiff",
-        height=h,
-        width=w,
-        count=3,
-        dtype="uint8",
-        crs="EPSG:4326",
-        transform=transform,
-    ) as dst:
-        dst.write(rgb)
-    print(f"[Demo] Örnek coğrafi referanslı uydu görüntüsü üretildi: {out_path}")
-
-
-def _infer_array(rgb: np.ndarray, model_path: Path, tile_size: int = 256) -> np.ndarray:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = smp.Unet(encoder_name="resnet34", encoder_weights=None, in_channels=3, classes=1).to(device)
-    model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
+    if in_channels == 5:
+        model = MultispectralParcelNet(in_channels=5).to(device)
+    else:
+        model = smp.Unet(
+            encoder_name="resnet34",
+            encoder_weights=None,
+            in_channels=in_channels,
+            classes=1,
+        ).to(device)
+
+    state = torch.load(model_path, map_location=device, weights_only=True)
+    model.load_state_dict(state)
     model.eval()
-
-    mx = np.percentile(rgb, 99) if rgb.max() > 255 else 255.0
-    rgb_norm = np.clip(rgb / (mx + 1e-6), 0.0, 1.0)
-    _, H, W = rgb_norm.shape
-    prob_map = np.zeros((H, W), dtype=np.float32)
-
-    with torch.no_grad():
-        for y in range(0, H, tile_size):
-            for x in range(0, W, tile_size):
-                y_end = min(y + tile_size, H)
-                x_end = min(x + tile_size, W)
-                patch = np.zeros((3, tile_size, tile_size), dtype=np.float32)
-                patch[:, : y_end - y, : x_end - x] = rgb_norm[:, y:y_end, x:x_end]
-
-                tensor = torch.from_numpy(patch).unsqueeze(0).to(device)
-                with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
-                    pred = torch.sigmoid(model(tensor))[0, 0].cpu().numpy()
-
-                prob_map[y:y_end, x:x_end] = pred[: y_end - y, : x_end - x]
-
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-
-    return prob_map
+    _MODEL_CACHE[key] = (model, device)
+    return model, device
 
 
 def predict_geotiff_bytes(
-    rgb_tif_bytes: bytes,
-    model_path: Path = Path("models/best_unet_real.pth"),
+    tif_bytes: bytes,
+    model_path: str | Path,
     tile_size: int = 256,
+    stride: int = 192,
 ) -> bytes:
-    """Streamlit için bellek içi Sentinel-2 RGB GeoTIFF baytlarından AI maskesi (.tif baytları) üretir."""
-    if not model_path.exists():
-        raise FileNotFoundError(f"Model dosyası bulunamadı: {model_path}")
-
-    with MemoryFile(rgb_tif_bytes) as mem_in:
-        with mem_in.open() as src:
+    """
+    3 bantlı RGB veya 5 bantlı (B04,B03,B02,B08,B11) GeoTIFF baytlarından
+    boş/uygun alan olasılık haritası (float32 GeoTIFF baytları) üretir.
+    """
+    with MemoryFile(tif_bytes) as mem:
+        with mem.open() as src:
+            in_channels = 5 if src.count >= 5 else 3
+            arr = src.read(list(range(1, in_channels + 1))).astype(np.float32)  # (C, H, W)
             profile = src.profile.copy()
-            rgb = src.read([1, 2, 3]).astype(np.float32)
 
-    prob_map = _infer_array(rgb, model_path, tile_size=tile_size)
+    # Ölçek kontrolü: 5 bant için [0,1] (/4000), 3 bant için [0,1] (/255)
+    if in_channels == 5:
+        if float(arr.max()) > 1.5:
+            arr = np.clip(arr / 4000.0, 0.0, 1.0)
+    else:
+        if float(arr.max()) > 1.5:
+            arr = np.clip(arr / 255.0, 0.0, 1.0)
 
-    profile.update(dtype="float32", count=1, compress="lzw")
-    with MemoryFile() as mem_out:
-        with mem_out.open(**profile) as dst:
+    c, h, w = arr.shape
+    pad_h = max(0, tile_size - h)
+    pad_w = max(0, tile_size - w)
+    if pad_h > 0 or pad_w > 0:
+        arr_pad = np.pad(arr, ((0, 0), (0, pad_h), (0, pad_w)), mode="reflect")
+    else:
+        arr_pad = arr
+
+    _, hp, wp = arr_pad.shape
+    model, device = _load_model(model_path, in_channels)
+
+    prob_sum = np.zeros((hp, wp), dtype=np.float32)
+    weight_sum = np.zeros((hp, wp), dtype=np.float32)
+
+    ys = list(range(0, max(1, hp - tile_size + 1), stride))
+    if ys[-1] != hp - tile_size:
+        ys.append(hp - tile_size)
+    xs = list(range(0, max(1, wp - tile_size + 1), stride))
+    if xs[-1] != wp - tile_size:
+        xs.append(wp - tile_size)
+
+    with torch.no_grad():
+        for y in ys:
+            for x in xs:
+                patch = arr_pad[:, y : y + tile_size, x : x + tile_size]
+                tensor = torch.from_numpy(patch).unsqueeze(0).to(device)
+                with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+                    logits = model(tensor)
+                prob = torch.sigmoid(logits)[0, 0].float().cpu().numpy()
+                prob_sum[y : y + tile_size, x : x + tile_size] += prob
+                weight_sum[y : y + tile_size, x : x + tile_size] += 1.0
+
+    prob_map = (prob_sum / np.maximum(weight_sum, 1e-6))[:h, :w].astype(np.float32)
+
+    profile.update(count=1, dtype="float32", nodata=None)
+    with MemoryFile() as out_mem:
+        with out_mem.open(**profile) as dst:
             dst.write(prob_map, 1)
-        return mem_out.read()
+        return out_mem.read()
 
 
-def run_inference(input_tif: Path, model_path: Path, output_tif: Path, tile_size: int = 256):
-    with rasterio.open(input_tif) as src:
-        profile = src.profile.copy()
-        rgb = src.read([1, 2, 3]).astype(np.float32)
-
-    prob_map = _infer_array(rgb, model_path, tile_size=tile_size)
-
-    output_tif.parent.mkdir(parents=True, exist_ok=True)
-    profile.update(dtype="float32", count=1, compress="lzw")
-    with rasterio.open(output_tif, "w", **profile) as dst:
-        dst.write(prob_map, 1)
-
-    print(f"AI Uygun Boş Alan Maskesi kaydedildi: {output_tif}")
 def snap_cells_to_best_open_pixel(
     sites_utm: gpd.GeoDataFrame,
     ai_mask_bytes: bytes | None,
@@ -142,15 +134,43 @@ def snap_cells_to_best_open_pixel(
 
     return list(gpd.GeoSeries(pts_src_crs, crs=src_crs).to_crs(epsg=4326))
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Eğitilmiş U-Net ile GeoTIFF Uygun Alan Maskesi Üret")
-    parser.add_argument("--input-tif", type=Path, default=Path("outputs/satellite/rgb.tif"))
-    parser.add_argument("--model", type=Path, default=Path("models/best_unet_real.pth"))
-    parser.add_argument("--output-tif", type=Path, default=Path("outputs/ai_uygun_alan.tif"))
-    parser.add_argument("--demo-geotiff", action="store_true")
-    args = parser.parse_args()
+def apply_exclusion_mask(
+    ai_mask_bytes: bytes,
+    exclusion_gdf: gpd.GeoDataFrame | None,
+) -> bytes:
+    """
+    Mevcut park, orman, mezarlık, spor sahası ve su poligonlarını AI olasılık
+    haritasında kesin olarak 0.0 (yasak alan) yapar.
+    """
+    if exclusion_gdf is None or exclusion_gdf.empty:
+        return ai_mask_bytes
 
-    if args.demo_geotiff:
-        create_demo_geotiff(args.input_tif)
+    from rasterio.features import rasterize
 
-    run_inference(args.input_tif, args.model, args.output_tif)
+    with MemoryFile(ai_mask_bytes) as mem:
+        with mem.open() as src:
+            arr = src.read(1).astype(np.float32)
+            profile = src.profile.copy()
+            excl_proj = exclusion_gdf.to_crs(src.crs)
+            shapes = [
+                (geom, 1)
+                for geom in excl_proj.geometry
+                if geom is not None and not geom.is_empty
+            ]
+            if not shapes:
+                return ai_mask_bytes
+
+            mask_arr = rasterize(
+                shapes=shapes,
+                out_shape=(src.height, src.width),
+                transform=src.transform,
+                fill=0,
+                all_touched=True,
+                dtype=np.uint8,
+            )
+            arr[mask_arr == 1] = 0.0
+
+    with MemoryFile() as out_mem:
+        with out_mem.open(**profile) as dst:
+            dst.write(arr, 1)
+        return out_mem.read()

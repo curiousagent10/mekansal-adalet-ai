@@ -158,3 +158,92 @@ def fetch_osm_facilities(
     result_gdf = gpd.GeoDataFrame(rows, crs="EPSG:4326")
     result_gdf.to_file(cache_file, driver="GeoJSON")
     return result_gdf
+
+def fetch_protected_green_areas(boundary_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """
+    Çalışma alanı içindeki mevcut park, orman, koru, mezarlık, spor sahası ve su
+    alanlarını OSM'den çeker ve yerel önbellekte saklar.
+    """
+    import hashlib
+    from pathlib import Path
+    import requests
+    from shapely.geometry import Polygon
+
+    b_wgs = boundary_gdf.to_crs(epsg=4326)
+    west, south, east, north = b_wgs.total_bounds
+
+    cache_dir = Path("data/osm_cache")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key = hashlib.md5(f"protected_{west:.4f}_{south:.4f}_{east:.4f}_{north:.4f}".encode()).hexdigest()[:12]
+    cache_file = cache_dir / f"protected_{key}.geojson"
+
+    if cache_file.exists():
+        try:
+            cached = gpd.read_file(cache_file)
+            if not cached.empty:
+                return cached
+        except Exception:
+            pass
+
+    query = f"""
+    [out:json][timeout:25];
+    (
+      way["leisure"~"^(park|nature_reserve|pitch|stadium|playground)$"]({south},{west},{north},{east});
+      relation["leisure"~"^(park|nature_reserve|pitch|stadium|playground)$"]({south},{west},{north},{east});
+      way["landuse"~"^(forest|cemetery|recreation_ground|military)$"]({south},{west},{north},{east});
+      relation["landuse"~"^(forest|cemetery|recreation_ground|military)$"]({south},{west},{north},{east});
+      way["natural"~"^(wood|water|wetland)$"]({south},{west},{north},{east});
+      relation["natural"~"^(wood|water|wetland)$"]({south},{west},{north},{east});
+    );
+    out geom;
+    """
+
+    endpoints = [
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+    ]
+    data = None
+    for url in endpoints:
+        try:
+            resp = requests.post(url, data={"data": query}, timeout=25)
+            if resp.status_code == 200:
+                data = resp.json()
+                break
+        except Exception:
+            continue
+
+    if not data:
+        return gpd.GeoDataFrame(columns=["geometry"], crs="EPSG:4326")
+
+    polys = []
+    for el in data.get("elements", []):
+        if el.get("type") == "way" and "geometry" in el:
+            coords = [(p["lon"], p["lat"]) for p in el["geometry"]]
+            if len(coords) >= 4 and coords[0] == coords[-1]:
+                poly = Polygon(coords)
+                if not poly.is_valid:
+                    poly = poly.buffer(0)
+                if not poly.is_empty:
+                    polys.append(poly)
+        elif el.get("type") == "relation" and "members" in el:
+            for mem in el["members"]:
+                if mem.get("role", "outer") in ("outer", "") and "geometry" in mem:
+                    coords = [(p["lon"], p["lat"]) for p in mem["geometry"]]
+                    if len(coords) >= 4 and coords[0] == coords[-1]:
+                        poly = Polygon(coords)
+                        if not poly.is_valid:
+                            poly = poly.buffer(0)
+                        if not poly.is_empty:
+                            polys.append(poly)
+
+    if not polys:
+        return gpd.GeoDataFrame(columns=["geometry"], crs="EPSG:4326")
+
+    gdf = gpd.GeoDataFrame({"geometry": polys}, crs="EPSG:4326")
+    gdf = gpd.clip(gdf, b_wgs)
+    if not gdf.empty:
+        try:
+            gdf.to_file(cache_file, driver="GeoJSON")
+        except Exception:
+            pass
+    return gdf

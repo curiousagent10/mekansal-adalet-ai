@@ -6,13 +6,9 @@ import matplotlib.pyplot as plt
 import streamlit as st
 import streamlit.components.v1 as components
 
-from network_isochrone import compute_top_k_isochrones
-from dem_fetcher import fetch_copernicus_slope
 from grid import create_analysis_grid
 from indices import generate_demo_area_and_features, attach_features_hybrid
 from osm_fetcher import fetch_osm_facilities, fetch_protected_green_areas, FACILITY_FILTERS
-from sentinel_fetcher import fetch_satellite_layers
-from infer_seg import predict_geotiff_bytes, snap_cells_to_best_open_pixel, apply_exclusion_mask, apply_slope_mask
 from pop_fetcher import (
     fetch_worldpop_layer,
     attach_population_to_grid,
@@ -29,6 +25,85 @@ from scoring import (
 )
 
 st.set_page_config(page_title="Mekânsal Adalet Analiz Motoru", layout="wide")
+
+dark_mode = st.sidebar.toggle("🌙 Karanlık Mod", value=True)
+
+if dark_mode:
+    bg_color = "#0B1120"
+    sidebar_bg = "#111827"
+    card_bg = "#1E293B"
+    border_color = "#334155"
+    text_color = "#F8FAFC"
+    muted_color = "#94A3B8"
+else:
+    bg_color = "#F8FAFC"
+    sidebar_bg = "#FFFFFF"
+    card_bg = "#FFFFFF"
+    border_color = "#E2E8F0"
+    text_color = "#0F172A"
+    muted_color = "#64748B"
+
+st.markdown(f"""
+<style>
+    .stApp {{
+        background-color: {bg_color} !important;
+        color: {text_color} !important;
+    }}
+    header[data-testid="stHeader"] {{
+        background-color: {bg_color} !important;
+    }}
+    .block-container {{
+        padding-top: 1.2rem;
+        padding-bottom: 1.5rem;
+        max-width: 1440px;
+    }}
+    section[data-testid="stSidebar"] {{
+        background-color: {sidebar_bg} !important;
+        border-right: 1px solid {border_color};
+    }}
+    h1, h2, h3, h4, p, label, .stMarkdown, .stRadio label, .stCheckbox label {{
+        color: {text_color} !important;
+    }}
+    div[data-testid="stCaptionContainer"] p {{
+        color: {muted_color} !important;
+    }}
+    /* Modern KPI Kartları */
+    div[data-testid="stMetric"] {{
+        background-color: {card_bg} !important;
+        border: 1px solid {border_color} !important;
+        border-radius: 12px;
+        padding: 14px 18px;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+    }}
+    div[data-testid="stMetricLabel"] p,
+    div[data-testid="stMetricLabel"] div {{
+        font-size: 0.82rem;
+        color: {muted_color} !important;
+        font-weight: 500;
+    }}
+    div[data-testid="stMetricValue"] div {{
+        font-size: 1.55rem;
+        font-weight: 700;
+        color: {text_color} !important;
+    }}
+    div[data-testid="stExpander"] {{
+        background-color: {card_bg} !important;
+        border: 1px solid {border_color} !important;
+        border-radius: 10px;
+    }}
+    button[data-testid="stBaseButton-secondary"],
+    div[data-testid="stDownloadButton"] button {{
+        background-color: {card_bg} !important;
+        color: {text_color} !important;
+        border: 1px solid {border_color} !important;
+        border-radius: 8px;
+    }}
+    iframe {{
+        border-radius: 12px;
+        border: 1px solid {border_color};
+    }}
+</style>
+""", unsafe_allow_html=True)
 
 
 @st.cache_data(show_spinner=False)
@@ -50,6 +125,7 @@ def cached_osm_fetch(boundary_geojson_str: str, facility_type: str) -> tuple[str
 def cached_satellite_fetch(boundary_geojson_str: str) -> tuple[dict | None, dict | None, str | None]:
     try:
         b_gdf = gpd.read_file(io.StringIO(boundary_geojson_str))
+        from sentinel_fetcher import fetch_satellite_layers
         rasters, meta = fetch_satellite_layers(b_gdf)
         return rasters, meta, None
     except Exception as exc:
@@ -69,6 +145,7 @@ def cached_worldpop_fetch(boundary_geojson_str: str) -> tuple[bytes | None, dict
 @st.cache_data(show_spinner=False)
 def cached_ai_inference(rgb_bytes: bytes, model_path_str: str) -> tuple[bytes | None, str | None]:
     try:
+        from infer_seg import predict_geotiff_bytes
         mask_bytes = predict_geotiff_bytes(rgb_bytes, model_path=Path(model_path_str))
         return mask_bytes, None
     except Exception as exc:
@@ -87,6 +164,7 @@ def cached_slope_fetch(boundary_wkt: str) -> tuple[bytes | None, dict | None, st
     try:
         from shapely import wkt
         b_gdf = gpd.GeoDataFrame(geometry=[wkt.loads(boundary_wkt)], crs="EPSG:4326")
+        from dem_fetcher import fetch_copernicus_slope
         slope_bytes, meta = fetch_copernicus_slope(b_gdf)
         return slope_bytes, meta, None
     except Exception as exc:
@@ -107,6 +185,7 @@ def cached_isochrones(
             geometry=[wkt.loads(p) for p in points_wkt_list],
             crs="EPSG:4326",
         )
+        from network_isochrone import compute_top_k_isochrones
         iso_gdf, summary = compute_top_k_isochrones(
             b_gdf, p_gdf, walk_minutes=walk_minutes, slope_bytes=slope_bytes
         )
@@ -309,6 +388,7 @@ if auto_ai_bytes is not None:
                 b_wkt = boundary_gdf.to_crs(epsg=4326).geometry.union_all().wkt
                 protected_gdf = cached_protected_green(b_wkt)
                 if not protected_gdf.empty:
+                    from infer_seg import apply_exclusion_mask
                     auto_ai_bytes = apply_exclusion_mask(auto_ai_bytes, protected_gdf)
                     if ai_model_used:
                         ai_model_used += f" | {len(protected_gdf)} korunan yeşil/su alanı dışlandı"
@@ -322,6 +402,7 @@ if auto_ai_bytes is not None:
             b_wkt = boundary_gdf.to_crs(epsg=4326).geometry.union_all().wkt
             slope_bytes, slope_meta, slope_err = cached_slope_fetch(b_wkt)
             if slope_err is None and slope_bytes is not None:
+                from infer_seg import apply_slope_mask
                 auto_ai_bytes, steep_ratio = apply_slope_mask(auto_ai_bytes, slope_bytes, max_slope_pct)
                 if ai_model_used:
                     ai_model_used += f" | Eğim >%{max_slope_pct} (%{steep_ratio:.1f} alan) dışlandı"
@@ -485,6 +566,7 @@ for _, row in fac_wgs.iterrows():
         tooltip=f"Mevcut: {label}",
     ).add_to(m)
 
+from infer_seg import snap_cells_to_best_open_pixel
 snapped_pts_wgs = snap_cells_to_best_open_pixel(selected_sites, raster_map.get("suitable_land_ratio"))
 for rank, ((_, row), pt) in enumerate(zip(sites_wgs.iterrows(), snapped_pts_wgs), start=1):
     puan = row[score_field]
@@ -589,6 +671,14 @@ with col_chart:
     if impact_fair is not None:
         st.subheader("Yürüme Süresi Dağılımı" if is_simple else "Erişim Mesafesi Dağılımı")
         fig, ax = plt.subplots(figsize=(5, 4))
+        if dark_mode:
+            fig.patch.set_facecolor("#1E293B")
+            ax.set_facecolor("#0F172A")
+            ax.tick_params(colors="#CBD5E1")
+            ax.xaxis.label.set_color("#E2E8F0")
+            ax.yaxis.label.set_color("#E2E8F0")
+            for spine in ax.spines.values():
+                spine.set_color("#334155")
         if is_simple:
             ax.hist(impact_fair["dist_before"] / 80.0, bins=20, alpha=0.45, label="Başlangıç")
             ax.hist(impact_biased["dist_after"] / 80.0, bins=20, alpha=0.45, label="Rant Odaklı")

@@ -1,6 +1,6 @@
 # Mekânsal Adalet Analiz Motoru (`mekansal-adalet-ai`)
 
-Kentsel alanlarda park, yeşil alan ve kamusal tesislerin mekânsal dağılımını değerlendiren; **GeoJSON dosyalarından uydu görüntüleri, nüfus yoğunluğu, OpenStreetMap (OSM) verileri ve 5 bantlı derin öğrenme segmentasyonunu** birleştirerek en adil yeni tesis konumlarını öneren CBS & Yapay Zekâ karar destek uygulaması.
+Kentsel alanlarda park, yeşil alan ve kamusal tesislerin mekânsal dağılımını değerlendiren; **GeoJSON dosyalarından belirtilen bölgenin uydu görüntülerini, nüfus yoğunluğunu, OpenStreetMap (OSM) verilerini ve 5 bantlı derin öğrenme segmentasyonuyla** birleştirerek en adil yeni tesis konumlarını öneren CBS & Yapay Zekâ karar destek uygulaması.
 
 ---
 
